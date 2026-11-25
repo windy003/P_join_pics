@@ -866,6 +866,9 @@ class CustomGraphicsView(QGraphicsView):
         self.main_window = None
         # 画线时最近一次鼠标的原始场景坐标（未做正交约束），用于按下/松开 Shift 时刷新预览
         self._last_line_cursor_pos = None
+        # 画线模式下按住 Shift 点击两点连线的进行中状态：True 表示已确定起点、等待第二点
+        self._line_two_click_pending = False
+        self.viewport().setMouseTracking(True)
 
     @staticmethod
     def _constrain_to_orthogonal(start_point, end_point):
@@ -876,9 +879,28 @@ class CustomGraphicsView(QGraphicsView):
             return QPointF(end_point.x(), start_point.y())
         return QPointF(start_point.x(), end_point.y())
 
+    def _cancel_line_drawing(self):
+        """取消画线模式下进行中的画线（含 Shift 两点连线），返回是否确实取消了"""
+        mw = self.main_window
+        if not mw or not mw.line_mode:
+            return False
+        if mw.line_start_point is None and not self._line_two_click_pending:
+            return False
+        if mw.temp_line:
+            self.scene().removeItem(mw.temp_line)
+            mw.temp_line = None
+        mw.line_start_point = None
+        self._line_two_click_pending = False
+        self._last_line_cursor_pos = None
+        mw.status_bar.showMessage("已取消画线")
+        return True
+
     def _update_line_preview(self):
         """根据当前 Shift 状态刷新画线预览"""
         if not (self.main_window and self.main_window.line_mode):
+            return
+        # Shift 两点连线模式下，终点跟随鼠标自由移动，不做正交约束
+        if self._line_two_click_pending:
             return
         if not (self.main_window.line_start_point and self.main_window.temp_line):
             return
@@ -894,6 +916,14 @@ class CustomGraphicsView(QGraphicsView):
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Shift:
             self._update_line_preview()
+            if (self.main_window and self.main_window.line_mode
+                    and not self._line_two_click_pending
+                    and self.main_window.line_start_point is None):
+                self.main_window.status_bar.showMessage(
+                    "Shift 两点连线：点击第一个点，再点击第二个点即可连接")
+        elif event.key() == Qt.Key_Escape and self._cancel_line_drawing():
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
@@ -901,7 +931,25 @@ class CustomGraphicsView(QGraphicsView):
             self._update_line_preview()
         super().keyReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        # 快速连点两次时，第二次点击会以“双击”事件到达；
+        # 在 Shift 两点连线模式下把它当作第二次单击处理，保证能完成连线
+        if (self.main_window and self.main_window.line_mode
+                and self._line_two_click_pending
+                and event.button() == Qt.LeftButton):
+            self.mousePressEvent(event)
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mousePressEvent(self, event):
+        # 画线模式下，Shift 两点连线进行中：右键取消
+        if (self.main_window and self.main_window.line_mode
+                and self._line_two_click_pending
+                and event.button() == Qt.RightButton):
+            self._cancel_line_drawing()
+            event.accept()
+            return
+
         if self.main_window and self.main_window.arrow_mode and event.button() == Qt.LeftButton:
             # 箭头绘制模式
             scene_pos = self.mapToScene(event.pos())
@@ -918,8 +966,32 @@ class CustomGraphicsView(QGraphicsView):
         elif self.main_window and self.main_window.line_mode and event.button() == Qt.LeftButton:
             # 画线绘制模式
             scene_pos = self.mapToScene(event.pos())
+
+            if self._line_two_click_pending and self.main_window.line_start_point is not None:
+                # Shift 两点连线的第二次点击：直接连接两点完成画线
+                start_point = self.main_window.line_start_point
+                if self.main_window.temp_line:
+                    self.scene().removeItem(self.main_window.temp_line)
+                    self.main_window.temp_line = None
+                self._line_two_click_pending = False
+                self.main_window.line_start_point = None
+                self._last_line_cursor_pos = None
+
+                if (start_point - scene_pos).manhattanLength() > 10:
+                    line = LineItem(start_point, scene_pos)
+                    self.scene().addItem(line)
+                    self.main_window.drawing_undo_stack.push_add_item(self.scene(), line)
+
+                self.main_window.line_mode_timer.start(60000)
+                self.main_window.status_bar.showMessage(
+                    "细线绘制模式：拖动绘制，或按住 Shift 点击两点连线")
+                event.accept()
+                return
+
             self.main_window.line_start_point = scene_pos
             self._last_line_cursor_pos = scene_pos
+            # 按住 Shift 点击第一点：进入两点连线模式，松开鼠标后等待第二点
+            self._line_two_click_pending = bool(event.modifiers() & Qt.ShiftModifier)
 
             # 创建临时线条用于预览
             pen = QPen(QColor(255, 0, 0, 150), 2, Qt.DashLine)
@@ -928,6 +1000,9 @@ class CustomGraphicsView(QGraphicsView):
             )
             # 重置定时器（用户有操作）
             self.main_window.line_mode_timer.start(60000)
+            if self._line_two_click_pending:
+                self.main_window.status_bar.showMessage(
+                    "Shift 两点连线：已确定起点，点击第二个点完成（Esc / 右键取消）")
             event.accept()  # 标记事件已处理
         elif self.main_window and self.main_window.rect_mode and event.button() == Qt.LeftButton:
             # 矩形绘制模式
@@ -996,10 +1071,12 @@ class CustomGraphicsView(QGraphicsView):
             # 强制保持十字光标
             self.viewport().setCursor(Qt.CrossCursor)
             if self.main_window.line_start_point:
-                # 更新临时细线（按住 Shift 时约束为水平/垂直线）
+                # 更新临时细线（拖动绘制时，按住 Shift 约束为水平/垂直线；
+                # Shift 两点连线模式下终点自由跟随鼠标，不做正交约束）
                 scene_pos = self.mapToScene(event.pos())
                 self._last_line_cursor_pos = scene_pos
-                if event.modifiers() & Qt.ShiftModifier:
+                if (not self._line_two_click_pending
+                        and event.modifiers() & Qt.ShiftModifier):
                     scene_pos = self._constrain_to_orthogonal(
                         self.main_window.line_start_point, scene_pos)
                 if self.main_window.temp_line:
@@ -1043,6 +1120,10 @@ class CustomGraphicsView(QGraphicsView):
                 self.main_window.arrow_start_point = None
             event.accept()  # 标记事件已处理
         elif self.main_window and self.main_window.line_mode and event.button() == Qt.LeftButton:
+            if self._line_two_click_pending:
+                # Shift 两点连线：松开鼠标不结束，继续等待第二个点
+                event.accept()
+                return
             if self.main_window.line_start_point:
                 scene_pos = self.mapToScene(event.pos())
                 # 按住 Shift 时终点约束为水平/垂直线
@@ -1197,7 +1278,7 @@ class ImageComposer(QMainWindow):
         # 创建状态栏
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("就绪 | Ctrl+S 合并 | Ctrl+Z 撤销 | Ctrl+O 导入 | Alt+S 导出 | Ctrl+A 箭头 | Ctrl+L 线 | Ctrl+R 矩形 | Ctrl+T 文字 | Ctrl+M 移动")
+        self.status_bar.showMessage("就绪 | Ctrl+S 合并 | Ctrl+Z 撤销 | Ctrl+O 导入 | Alt+S 导出 | Shift+两点连线 | Ctrl+A 箭头 | Ctrl+L 线 | Ctrl+R 矩形 | Ctrl+T 文字 | Ctrl+M 移动")
 
         # 图片计数
         self.image_count = 0
@@ -1910,7 +1991,7 @@ class ImageComposer(QMainWindow):
         if self.line_mode:
             self.line_action.setChecked(True)
             self.line_mode_timer.start(60000)
-            self.status_bar.showMessage("细线绘制模式：按住鼠标左键拖动绘制细线 | 1分钟无操作自动退出")
+            self.status_bar.showMessage("细线绘制模式：拖动绘制，或按住 Shift 点击两点连线 | 1分钟无操作自动退出")
             return
 
         self.line_mode = self.line_action.isChecked()
@@ -1943,7 +2024,7 @@ class ImageComposer(QMainWindow):
             self.view.setCursor(Qt.CrossCursor)
             self.view.viewport().setCursor(Qt.CrossCursor)
             self.view.viewport().setMouseTracking(True)
-            self.status_bar.showMessage("细线绘制模式：按住鼠标左键拖动绘制细线 | 1分钟无操作自动退出")
+            self.status_bar.showMessage("细线绘制模式：拖动绘制，或按住 Shift 点击两点连线 | 1分钟无操作自动退出")
             # 启动1分钟定时器
             self.line_mode_timer.start(60000)  # 60000毫秒 = 1分钟
         else:
@@ -1962,6 +2043,7 @@ class ImageComposer(QMainWindow):
                 self.scene.removeItem(self.temp_line)
                 self.temp_line = None
             self.line_start_point = None
+            self.view._line_two_click_pending = False
 
     def auto_exit_line_mode(self):
         """1分钟无操作后自动退出画线模式"""
