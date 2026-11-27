@@ -868,6 +868,8 @@ class CustomGraphicsView(QGraphicsView):
         self._last_line_cursor_pos = None
         # 画线模式下按住 Shift 点击两点连线的进行中状态：True 表示已确定起点、等待第二点
         self._line_two_click_pending = False
+        # 矩形模式下按住 Shift 点击两点确定对角线的进行中状态：True 表示已确定第一个端点、等待第二个端点
+        self._rect_two_click_pending = False
         self.viewport().setMouseTracking(True)
 
     @staticmethod
@@ -913,6 +915,37 @@ class CustomGraphicsView(QGraphicsView):
         self.main_window.temp_line.setLine(
             QLineF(self.main_window.line_start_point, end_point))
 
+    def _cancel_rect_drawing(self):
+        """取消矩形模式下进行中的绘制（含 Shift 两点矩形），返回是否确实取消了"""
+        mw = self.main_window
+        if not mw or not mw.rect_mode:
+            return False
+        if mw.rect_start_point is None and not self._rect_two_click_pending:
+            return False
+        if mw.temp_rect:
+            self.scene().removeItem(mw.temp_rect)
+            mw.temp_rect = None
+        mw.rect_start_point = None
+        self._rect_two_click_pending = False
+        mw.status_bar.showMessage("已取消绘制矩形")
+        return True
+
+    def _finish_rect(self, end_point):
+        """以当前起点和给定终点（对角线的另一端点）创建矩形框，并清理临时状态"""
+        mw = self.main_window
+        start_point = mw.rect_start_point
+        if mw.temp_rect:
+            self.scene().removeItem(mw.temp_rect)
+            mw.temp_rect = None
+        mw.rect_start_point = None
+        self._rect_two_click_pending = False
+        # 创建矩形框（只有当起点和终点不同时）
+        if start_point is not None and (start_point - end_point).manhattanLength() > 10:
+            rect = RectItem(start_point, end_point)
+            self.scene().addItem(rect)
+            # 添加到撤销栈
+            mw.drawing_undo_stack.push_add_item(self.scene(), rect)
+
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Shift:
             self._update_line_preview()
@@ -921,9 +954,15 @@ class CustomGraphicsView(QGraphicsView):
                     and self.main_window.line_start_point is None):
                 self.main_window.status_bar.showMessage(
                     "Shift 两点连线：点击第一个点，再点击第二个点即可连接")
-        elif event.key() == Qt.Key_Escape and self._cancel_line_drawing():
-            event.accept()
-            return
+            elif (self.main_window and self.main_window.rect_mode
+                    and not self._rect_two_click_pending
+                    and self.main_window.rect_start_point is None):
+                self.main_window.status_bar.showMessage(
+                    "Shift 两点矩形：点击对角线的第一个点，再点击第二个点即可绘制矩形")
+        elif event.key() == Qt.Key_Escape:
+            if self._cancel_line_drawing() or self._cancel_rect_drawing():
+                event.accept()
+                return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event):
@@ -933,10 +972,10 @@ class CustomGraphicsView(QGraphicsView):
 
     def mouseDoubleClickEvent(self, event):
         # 快速连点两次时，第二次点击会以“双击”事件到达；
-        # 在 Shift 两点连线模式下把它当作第二次单击处理，保证能完成连线
-        if (self.main_window and self.main_window.line_mode
-                and self._line_two_click_pending
-                and event.button() == Qt.LeftButton):
+        # 在 Shift 两点连线/两点矩形模式下把它当作第二次单击处理，保证能完成绘制
+        if (self.main_window and event.button() == Qt.LeftButton
+                and ((self.main_window.line_mode and self._line_two_click_pending)
+                     or (self.main_window.rect_mode and self._rect_two_click_pending))):
             self.mousePressEvent(event)
             return
         super().mouseDoubleClickEvent(event)
@@ -947,6 +986,14 @@ class CustomGraphicsView(QGraphicsView):
                 and self._line_two_click_pending
                 and event.button() == Qt.RightButton):
             self._cancel_line_drawing()
+            event.accept()
+            return
+
+        # 画矩形模式下，Shift 两点矩形进行中：右键取消
+        if (self.main_window and self.main_window.rect_mode
+                and self._rect_two_click_pending
+                and event.button() == Qt.RightButton):
+            self._cancel_rect_drawing()
             event.accept()
             return
 
@@ -1007,7 +1054,19 @@ class CustomGraphicsView(QGraphicsView):
         elif self.main_window and self.main_window.rect_mode and event.button() == Qt.LeftButton:
             # 矩形绘制模式
             scene_pos = self.mapToScene(event.pos())
+
+            if self._rect_two_click_pending and self.main_window.rect_start_point is not None:
+                # Shift 两点矩形的第二次点击：以两点为对角线完成矩形
+                self._finish_rect(scene_pos)
+                self.main_window.rect_mode_timer.start(60000)
+                self.main_window.status_bar.showMessage(
+                    "矩形绘制模式：拖动绘制，或按住 Shift 点击两点绘制矩形")
+                event.accept()
+                return
+
             self.main_window.rect_start_point = scene_pos
+            # 按住 Shift 点击第一点：进入两点矩形模式，松开鼠标后等待第二点
+            self._rect_two_click_pending = bool(event.modifiers() & Qt.ShiftModifier)
 
             # 创建临时矩形用于预览
             pen = QPen(QColor(255, 0, 0, 150), 3, Qt.DashLine)
@@ -1016,6 +1075,9 @@ class CustomGraphicsView(QGraphicsView):
             )
             # 重置定时器（用户有操作）
             self.main_window.rect_mode_timer.start(60000)
+            if self._rect_two_click_pending:
+                self.main_window.status_bar.showMessage(
+                    "Shift 两点矩形：已确定第一个端点，点击对角线的另一个端点完成（Esc / 右键取消）")
             event.accept()  # 标记事件已处理
         elif self.main_window and self.main_window.text_mode and event.button() == Qt.LeftButton:
             # 文本输入模式
@@ -1147,22 +1209,13 @@ class CustomGraphicsView(QGraphicsView):
                 self._last_line_cursor_pos = None
             event.accept()  # 标记事件已处理
         elif self.main_window and self.main_window.rect_mode and event.button() == Qt.LeftButton:
+            if self._rect_two_click_pending:
+                # Shift 两点矩形：松开鼠标不结束，继续等待第二个端点
+                event.accept()
+                return
             if self.main_window.rect_start_point:
                 scene_pos = self.mapToScene(event.pos())
-
-                # 移除临时矩形
-                if self.main_window.temp_rect:
-                    self.scene().removeItem(self.main_window.temp_rect)
-                    self.main_window.temp_rect = None
-
-                # 创建矩形框（只有当起点和终点不同时）
-                if (self.main_window.rect_start_point - scene_pos).manhattanLength() > 10:
-                    rect = RectItem(self.main_window.rect_start_point, scene_pos)
-                    self.scene().addItem(rect)
-                    # 添加到撤销栈
-                    self.main_window.drawing_undo_stack.push_add_item(self.scene(), rect)
-
-                self.main_window.rect_start_point = None
+                self._finish_rect(scene_pos)
             event.accept()  # 标记事件已处理
         else:
             super().mouseReleaseEvent(event)
@@ -1278,7 +1331,7 @@ class ImageComposer(QMainWindow):
         # 创建状态栏
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
-        self.status_bar.showMessage("就绪 | Ctrl+S 合并 | Ctrl+Z 撤销 | Ctrl+O 导入 | Alt+S 导出 | Shift+两点连线 | Ctrl+A 箭头 | Ctrl+L 线 | Ctrl+R 矩形 | Ctrl+T 文字 | Ctrl+M 移动")
+        self.status_bar.showMessage("就绪 | Ctrl+S 合并 | Ctrl+Z 撤销 | Ctrl+O 导入 | Alt+S 导出 | Shift+两点连线/矩形 | Ctrl+A 箭头 | Ctrl+L 线 | Ctrl+R 矩形 | Ctrl+T 文字 | Ctrl+M 移动")
 
         # 图片计数
         self.image_count = 0
@@ -2060,7 +2113,7 @@ class ImageComposer(QMainWindow):
         if self.rect_mode:
             self.rect_action.setChecked(True)
             self.rect_mode_timer.start(60000)
-            self.status_bar.showMessage("矩形绘制模式：按住鼠标左键拖动绘制矩形框 | 1分钟无操作自动退出")
+            self.status_bar.showMessage("矩形绘制模式：拖动绘制，或按住 Shift 点击两点绘制矩形 | 1分钟无操作自动退出")
             return
 
         self.rect_mode = self.rect_action.isChecked()
@@ -2093,7 +2146,7 @@ class ImageComposer(QMainWindow):
             self.view.setCursor(Qt.CrossCursor)
             self.view.viewport().setCursor(Qt.CrossCursor)
             self.view.viewport().setMouseTracking(True)
-            self.status_bar.showMessage("矩形绘制模式：按住鼠标左键拖动绘制矩形框 | 1分钟无操作自动退出")
+            self.status_bar.showMessage("矩形绘制模式：拖动绘制，或按住 Shift 点击两点绘制矩形 | 1分钟无操作自动退出")
             self.play_ctrl_s_sound()
             # 启动1分钟定时器
             self.rect_mode_timer.start(60000)  # 60000毫秒 = 1分钟
@@ -2113,6 +2166,7 @@ class ImageComposer(QMainWindow):
                 self.scene.removeItem(self.temp_rect)
                 self.temp_rect = None
             self.rect_start_point = None
+            self.view._rect_two_click_pending = False
 
     def auto_exit_rect_mode(self):
         """1分钟无操作后自动退出矩形模式"""
