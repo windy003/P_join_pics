@@ -1031,8 +1031,8 @@ class CustomGraphicsView(QGraphicsView):
             # 细线模式默认就是两点连线：点击第一点后等待第二点
             self._line_two_click_pending = True
 
-            # 创建临时线条用于预览
-            pen = QPen(QColor(255, 0, 0, 150), 2, Qt.DashLine)
+            # 创建临时线条用于预览（未定型时为黄色，定型后生成的 LineItem 为红色）
+            pen = QPen(QColor(255, 215, 0, 200), 2, Qt.DashLine)
             self.main_window.temp_line = self.scene().addLine(
                 scene_pos.x(), scene_pos.y(), scene_pos.x(), scene_pos.y(), pen
             )
